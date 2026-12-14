@@ -101,6 +101,31 @@ model-space --root /data     # also scan this folder (repeatable)
 
 Click a column header to sort by it.
 
+### Filtering
+
+Plain words match the name, path or format, and every word must match. Tokens narrow
+it further, on both the Move and Clean up tabs:
+
+| Token | Matches |
+|---|---|
+| `kind:gguf` | format or source (`gguf`, `safetensors`, `hf`, `ollama`, `partial` …) |
+| `size:>10G` | size on disk; `>`, `>=`, `<`, `<=` (no sign means at least) |
+| `older:90d` / `newer:7d` | last used at least / less than this long ago (`d`, `w`, `mo`, `y`) |
+| `disk:nvme` | mount point, device or disk type; a path such as `disk:/data` means exactly that mount |
+| `flag:svc` | `use`, `svc`, `dup`, `link`, `ro` or `partial` |
+| `name:qwen` / `path:old` | only the name / only the path |
+
+Put `-` in front to exclude (`-name:whisper`, `-flag:svc`), separate alternatives with a
+comma (`kind:gguf,onnx`), and quote text to match it literally (`path:"my models"`,
+`"-it"`). A token that can't be understood shows no models and says why, rather than
+being ignored.
+
+For example, big GGUFs that nothing has touched in three months and no service uses:
+
+```
+kind:gguf size:>10G older:90d -flag:svc
+```
+
 ## How it works
 
 - **Scanning** walks every real mounted filesystem in parallel (system directories on

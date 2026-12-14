@@ -23,6 +23,9 @@ Effort: ~ small · ~~ medium · ~~~ large.
   From Add SMB: username + password (+ optional host) → **Find shares** scans
   local subnets for TCP 445, lists disk shares per host (`smbclient` or built-in
   SMB2/NTLMv2), multi-select and mount. Host blank = whole LAN.
+- **Filter language** — [reach] · ~
+  `kind:gguf size:>10G older:90d disk:nvme flag:svc -name:whisper` in the filter box on
+  Move and Clean up. A bad token matches nothing and says why.
 
 ## First batch
 
@@ -35,8 +38,8 @@ space.
 
 Before starting feature work on the grouping code, lock down `group_files`,
 `build_models` and `plan_moves` with unit tests — they are pure functions over
-`FileRec`/`Model` and are the parts every item below leans on. The repo has no
-tests yet.
+`FileRec`/`Model` and are the parts every item below leans on. Only the
+filter language has tests so far (`tests/`).
 
 ---
 
@@ -156,16 +159,10 @@ page-cache bypass in `copy_file()` already handles the eviction half of this.
 
 ## 4 · Reach
 
-### Filter language + saved presets · [reach] · ~
+### Saved filter presets · [reach] · ~
 
-`matches()` is a substring AND over name/path/format. Add tokens:
-
-```
-kind:gguf  size:>10G  older:90d  disk:nvme  flag:svc  arch:qwen2  -name:whisper
-```
-
-plus named saved filters in `config.json`. Makes the Clean up tab dramatically
-sharper.
+Named saved filters in `config.json`, on top of the filter language. An `arch:` token
+can join it once header metadata is read.
 
 ### Headless mode · [reach] · ~
 
