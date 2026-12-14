@@ -17,7 +17,14 @@ Tabs:  1  Storage    used / free on every disk, and how much of it is models
 
 Keys (tables):  space/enter  select row     a  select all shown    n  clear selection
                 /            filter         m  move (tab 2)        d  delete (tab 3)
-                click a column header to sort        r  rescan     q  quit
+                s            add SMB share  r  rescan              q  quit
+                click a column header to sort
+
+SMB: from Storage, Add SMB share (or press s). Enter username and password,
+leave host blank, Find shares — scans the LAN for SMB servers and lists disk
+shares those credentials can see. Mounts use mount.cifs under
+~/.local/share/model-space/mnt/. Saved shares remount on startup; offline ones
+show as cards you can Mount or Forget. Once mounted they are ordinary disks.
 
 How models are found: every real filesystem is walked (system dirs on / are
 skipped) for weight files (.gguf .safetensors .bin .pt .pth .ckpt .onnx ...),
@@ -45,7 +52,9 @@ import os
 import queue
 import re
 import shutil
+import socket
 import stat
+import struct
 import subprocess
 import sys
 import threading
@@ -64,18 +73,24 @@ from textual.screen import ModalScreen
 from textual.widget import Widget
 from textual.widgets import (
     Button, Checkbox, DataTable, DirectoryTree, Footer, Header, Input, Label,
-    OptionList, ProgressBar, RichLog, Select, Static, TabbedContent, TabPane,
+    OptionList, ProgressBar, RichLog, Select, SelectionList, Static, TabbedContent,
+    TabPane,
 )
 from textual.widgets.option_list import Option
+from textual.widgets.selection_list import Selection
 
 HOME = str(Path.home())
 CACHE_FILE = Path(HOME) / ".cache/model-space/index.json"
 CONFIG_FILE = Path(HOME) / ".config/model-space/config.json"
+DATA_DIR = Path(HOME) / ".local/share/model-space"
+SMB_MNT_DIR = DATA_DIR / "mnt"
+SMB_CREDS_DIR = DATA_DIR / "creds"
 CACHE_VERSION = 1
 
 REAL_FS = {"ext2", "ext3", "ext4", "xfs", "btrfs", "zfs", "f2fs", "jfs", "bcachefs",
            "reiserfs", "vfat", "exfat", "ntfs", "ntfs3", "fuseblk", "nfs", "nfs4",
            "cifs", "smb3"}
+SMB_FS = {"cifs", "smb3"}
 
 KIND_BY_EXT = {".gguf": "gguf", ".ggml": "ggml", ".safetensors": "safetensors",
                ".bin": "bin", ".pt": "pytorch", ".pth": "pytorch", ".ckpt": "ckpt",
@@ -228,12 +243,22 @@ class Disk:
     used: int
     free: int
     label: str = ""
+    unc: str = ""                 # //host/share when fstype is cifs/smb3
+    managed: bool = False         # mounted (or saved) under SMB_MNT_DIR
+    online: bool = True           # False = saved SMB share that isn't mounted
+    smb_id: str = ""              # config id when this is a managed SMB share
 
     @property
     def frac(self) -> float:
         return self.used / ((self.used + self.free) or 1)
 
+    @property
+    def is_smb(self) -> bool:
+        return self.fstype in SMB_FS or bool(self.unc)
+
     def refresh(self) -> None:
+        if not self.online:
+            return
         try:
             v = os.statvfs(self.mount)
         except OSError:
@@ -316,10 +341,20 @@ def get_disks() -> list[Disk]:
             if st.st_dev in disks and len(disks[st.st_dev].mount) <= len(mnt):
                 continue
             fr = v.f_frsize
-            disks[st.st_dev] = Disk(mnt, dev, fstype, st.st_dev, v.f_blocks * fr,
-                                    (v.f_blocks - v.f_bfree) * fr, v.f_bavail * fr,
-                                    describe_device(dev))
+            unc = _unescape(dev) if fstype in SMB_FS and dev.startswith("//") else ""
+            label = describe_device(dev) if fstype not in SMB_FS else "SMB"
+            managed = fstype in SMB_FS and _under(mnt, SMB_MNT_DIR)
+            disks[st.st_dev] = Disk(mnt, _unescape(dev), fstype, st.st_dev,
+                                    v.f_blocks * fr, (v.f_blocks - v.f_bfree) * fr,
+                                    v.f_bavail * fr, label, unc=unc, managed=managed)
     return sorted(disks.values(), key=lambda d: (d.mount != "/", d.mount))
+
+
+def _under(path: str, root: Path) -> bool:
+    try:
+        return Path(path).resolve().is_relative_to(root.resolve())
+    except (OSError, ValueError):
+        return str(path).startswith(str(root) + "/") or path == str(root)
 
 
 def disk_for_path(disks: list[Disk], path: str) -> Disk | None:
@@ -1019,6 +1054,794 @@ def save_cache(models: list[Model], scanned_at: float) -> None:
                            "models": [m.to_json() for m in models]})
 
 
+# ─── SMB / CIFS shares ───────────────────────────────────────────────────────
+
+def find_mount_cifs() -> str | None:
+    for p in ("/sbin/mount.cifs", "/usr/sbin/mount.cifs"):
+        if os.path.isfile(p) and os.access(p, os.X_OK):
+            return p
+    return shutil.which("mount.cifs")
+
+
+def ensure_smb_dirs() -> None:
+    SMB_MNT_DIR.mkdir(parents=True, exist_ok=True)
+    SMB_CREDS_DIR.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(SMB_CREDS_DIR, 0o700)
+    except OSError:
+        pass
+
+
+def smb_slug(host: str, share: str) -> str:
+    raw = f"{host.strip()}-{share.strip()}".lower()
+    out = re.sub(r"[^a-z0-9._+-]+", "-", raw).strip("-")
+    return out or "share"
+
+
+def smb_unc(host: str, share: str) -> str:
+    host = host.strip().strip("/")
+    share = share.strip().strip("/")
+    return f"//{host}/{share}"
+
+
+def smb_id_for(host: str, share: str) -> str:
+    return smb_slug(host, share)
+
+
+def is_path_mounted(path: str) -> bool:
+    path = os.path.abspath(path)
+    try:
+        with open("/proc/self/mounts") as f:
+            for line in f:
+                parts = line.split()
+                if len(parts) > 1 and _unescape(parts[1]) == path:
+                    return True
+    except OSError:
+        pass
+    return False
+
+
+def write_smb_creds(share_id: str, username: str, password: str, domain: str = "") -> Path:
+    ensure_smb_dirs()
+    path = SMB_CREDS_DIR / share_id
+    lines = [f"username={username}\n", f"password={password}\n"]
+    if domain.strip():
+        lines.append(f"domain={domain.strip()}\n")
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        os.write(fd, "".join(lines).encode())
+        os.fchmod(fd, 0o600)
+    finally:
+        os.close(fd)
+    return path
+
+
+def delete_smb_creds(share_id: str) -> None:
+    try:
+        (SMB_CREDS_DIR / share_id).unlink()
+    except FileNotFoundError:
+        pass
+
+
+def smb_creds_path(share_id: str) -> Path:
+    return SMB_CREDS_DIR / share_id
+
+
+def load_smb_shares(config: dict) -> list[dict]:
+    raw = config.get("smb") or []
+    return [dict(s) for s in raw if isinstance(s, dict) and s.get("host") and s.get("share")]
+
+
+def save_smb_shares(config: dict, shares: list[dict]) -> None:
+    config["smb"] = shares
+    save_json(CONFIG_FILE, config)
+
+
+def smb_entry_mount(entry: dict) -> str:
+    if entry.get("mount"):
+        return entry["mount"]
+    return str(SMB_MNT_DIR / smb_slug(entry["host"], entry["share"]))
+
+
+def mount_smb(entry: dict, password: str | None = None) -> None:
+    """Mount an SMB share with mount.cifs. Raises RuntimeError on failure."""
+    helper = find_mount_cifs()
+    if not helper:
+        raise RuntimeError("mount.cifs not found — install cifs-utils")
+    host, share = entry["host"].strip(), entry["share"].strip()
+    if not host or not share:
+        raise RuntimeError("host and share are required")
+    unc = smb_unc(host, share)
+    mnt = smb_entry_mount(entry)
+    if is_path_mounted(mnt):
+        return
+    ensure_smb_dirs()
+    os.makedirs(mnt, exist_ok=True)
+    # Refuse to mount over a non-empty directory that isn't already a mount.
+    try:
+        if os.listdir(mnt):
+            raise RuntimeError(f"{mnt} is not empty — pick another mount point or empty it")
+    except FileNotFoundError:
+        os.makedirs(mnt, exist_ok=True)
+
+    share_id = entry.get("id") or smb_id_for(host, share)
+    username = (entry.get("username") or os.environ.get("USER") or "guest").strip()
+    domain = (entry.get("domain") or "").strip()
+    guest = bool(entry.get("guest")) or username.lower() == "guest"
+
+    opts = [
+        f"uid={os.getuid()}",
+        f"gid={os.getgid()}",
+        "file_mode=0644",
+        "dir_mode=0755",
+        "iocharset=utf8",
+        "mfsymlinks",
+        "_netdev",
+    ]
+    if entry.get("ro"):
+        opts.append("ro")
+    if entry.get("vers"):
+        opts.append(f"vers={entry['vers']}")
+
+    cred_path = None
+    if guest:
+        opts.append("guest")
+    else:
+        if password is not None:
+            cred_path = write_smb_creds(share_id, username, password, domain)
+        elif smb_creds_path(share_id).is_file():
+            cred_path = smb_creds_path(share_id)
+        else:
+            raise RuntimeError("no saved credentials — enter a password")
+        opts.append(f"credentials={cred_path}")
+        opts.append(f"username={username}")
+        if domain:
+            opts.append(f"domain={domain}")
+
+    cmd = [helper, unc, mnt, "-o", ",".join(opts)]
+    r = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+    if r.returncode != 0:
+        msg = (r.stderr or r.stdout or f"mount.cifs exited {r.returncode}").strip()
+        # Common mount.cifs messages are multi-line; keep the useful last line.
+        msg = next((ln for ln in reversed(msg.splitlines()) if ln.strip()), msg)
+        raise RuntimeError(msg)
+    if not is_path_mounted(mnt):
+        raise RuntimeError(f"mount.cifs returned success but {mnt} is not mounted")
+
+
+def unmount_smb(mount_path: str) -> None:
+    """Unmount a path. Raises RuntimeError on failure."""
+    mount_path = os.path.abspath(mount_path)
+    if not is_path_mounted(mount_path):
+        return
+    r = subprocess.run(["umount", mount_path], capture_output=True, text=True, timeout=60)
+    if r.returncode != 0:
+        # Lazy unmount as a fallback when the share is busy (open files, cwd).
+        r2 = subprocess.run(["umount", "-l", mount_path], capture_output=True, text=True, timeout=60)
+        if r2.returncode != 0:
+            msg = (r.stderr or r.stdout or r2.stderr or "umount failed").strip()
+            raise RuntimeError(msg)
+
+
+def offline_smb_disks(config: dict, mounted: list[Disk]) -> list[Disk]:
+    """Saved SMB shares that aren't currently mounted, as offline Disk cards."""
+    mounted_paths = {d.mount for d in mounted}
+    mounted_uncs = {d.unc for d in mounted if d.unc}
+    out = []
+    for entry in load_smb_shares(config):
+        mnt = smb_entry_mount(entry)
+        unc = smb_unc(entry["host"], entry["share"])
+        if mnt in mounted_paths or unc in mounted_uncs or is_path_mounted(mnt):
+            continue
+        out.append(Disk(mnt, unc, "cifs", -abs(hash(unc)) % (1 << 31) or -1,
+                        0, 0, 0, "SMB · offline", unc=unc, managed=True,
+                        online=False, smb_id=entry.get("id") or smb_id_for(entry["host"], entry["share"])))
+    return out
+
+
+def attach_smb_ids(disks: list[Disk], config: dict) -> None:
+    """Fill Disk.smb_id for managed mounts that match a saved share."""
+    by_mount = {smb_entry_mount(e): e for e in load_smb_shares(config)}
+    by_unc = {smb_unc(e["host"], e["share"]): e for e in load_smb_shares(config)}
+    for d in disks:
+        if not d.is_smb:
+            continue
+        entry = by_mount.get(d.mount) or by_unc.get(d.unc)
+        if entry:
+            d.smb_id = entry.get("id") or smb_id_for(entry["host"], entry["share"])
+            d.managed = True
+            if not d.unc:
+                d.unc = smb_unc(entry["host"], entry["share"])
+
+
+def disks_with_smb(config: dict) -> list[Disk]:
+    disks = get_disks()
+    attach_smb_ids(disks, config)
+    return disks + offline_smb_disks(config, disks)
+
+
+# ─── SMB discovery (LAN scan + share listing) ────────────────────────────────
+
+SKIP_SCAN_IFACE_RE = re.compile(
+    r"^(lo|docker\d*|br-.*|virbr\d*|veth.*|tailscale\d*|wg\d*|tun\d*|tap\d*)$")
+
+
+def find_smbclient() -> str | None:
+    return shutil.which("smbclient")
+
+
+def _md4(data: bytes) -> bytes:
+    """RFC 1320 MD4 (needed for NTLM; OpenSSL builds often omit it from hashlib)."""
+    def F(x, y, z): return (x & y) | (~x & z)
+    def G(x, y, z): return (x & y) | (x & z) | (y & z)
+    def H(x, y, z): return x ^ y ^ z
+    def rot(x, n): return ((x << n) | (x >> (32 - n))) & 0xffffffff
+    ml = len(data) * 8
+    data = data + b"\x80"
+    data += b"\x00" * ((56 - (len(data) % 64)) % 64)
+    data += ml.to_bytes(8, "little")
+    a, b, c, d = 0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476
+    for i in range(0, len(data), 64):
+        x = [int.from_bytes(data[i + j * 4:i + j * 4 + 4], "little") for j in range(16)]
+        aa, bb, cc, dd = a, b, c, d
+        for k, s in enumerate([3, 7, 11, 19] * 4):
+            a = rot((a + F(b, c, d) + x[k]) & 0xffffffff, s); a, b, c, d = d, a, b, c
+        for k, s in enumerate([3, 5, 9, 13] * 4):
+            a = rot((a + G(b, c, d) + x[[0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15][k]]
+                     + 0x5a827999) & 0xffffffff, s); a, b, c, d = d, a, b, c
+        for k, s in enumerate([3, 9, 11, 15] * 4):
+            a = rot((a + H(b, c, d) + x[[0, 8, 4, 12, 2, 10, 6, 14, 1, 9, 5, 13, 3, 11, 7, 15][k]]
+                     + 0x6ed9eba1) & 0xffffffff, s); a, b, c, d = d, a, b, c
+        a, b, c, d = (a + aa) & 0xffffffff, (b + bb) & 0xffffffff, (c + cc) & 0xffffffff, (d + dd) & 0xffffffff
+    return a.to_bytes(4, "little") + b.to_bytes(4, "little") + c.to_bytes(4, "little") + d.to_bytes(4, "little")
+
+
+def local_smb_subnets() -> list:
+    """IPv4 networks on real interfaces (skips docker/libvirt/tailscale/loopback)."""
+    import ipaddress
+    nets, seen = [], set()
+    try:
+        out = subprocess.run(["ip", "-4", "-o", "addr", "show", "scope", "global"],
+                             capture_output=True, text=True, timeout=5).stdout
+    except (OSError, subprocess.SubprocessError):
+        out = ""
+    for line in out.splitlines():
+        parts = line.split()
+        if len(parts) < 4:
+            continue
+        iface, cidr = parts[1], parts[3]
+        if SKIP_SCAN_IFACE_RE.match(iface):
+            continue
+        try:
+            iface_addr = ipaddress.ip_interface(cidr)
+        except ValueError:
+            continue
+        net = iface_addr.network
+        if net.num_addresses > 4096:  # skip huge prefixes
+            continue
+        key = str(net)
+        if key not in seen:
+            seen.add(key)
+            nets.append(net)
+    return nets
+
+
+def scan_smb_hosts(subnets=None, progress=None, cancel: threading.Event | None = None,
+                   timeout: float = 0.25, workers: int = 64) -> list[str]:
+    """Return IPs with TCP port 445 open across the given (or local) subnets."""
+    import ipaddress
+    subnets = list(subnets or local_smb_subnets())
+    targets = []
+    for net in subnets:
+        targets.extend(str(ip) for ip in net.hosts())
+    found, done = [], 0
+    lock = threading.Lock()
+    if cancel is None:
+        cancel = threading.Event()
+
+    def probe(ip: str):
+        nonlocal done
+        if cancel.is_set():
+            return
+        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        s.settimeout(timeout)
+        try:
+            s.connect((ip, 445))
+            with lock:
+                found.append(ip)
+        except OSError:
+            pass
+        finally:
+            s.close()
+            with lock:
+                done += 1
+                if progress and done % 16 == 0:
+                    progress(done, len(targets), len(found))
+
+    with concurrent_futures_pool(workers) as ex:
+        futs = [ex.submit(probe, ip) for ip in targets]
+        for f in futs:
+            if cancel.is_set():
+                break
+            try:
+                f.result()
+            except Exception:
+                pass
+    if progress:
+        progress(len(targets), len(targets), len(found))
+    # Prefer reverse-DNS labels but always return the IP for connecting.
+    return sorted(found, key=lambda ip: tuple(int(x) for x in ip.split(".")))
+
+
+def concurrent_futures_pool(workers: int):
+    import concurrent.futures
+    return concurrent.futures.ThreadPoolExecutor(max_workers=workers)
+
+
+def smb_host_label(ip: str) -> str:
+    try:
+        name = socket.getnameinfo((ip, 0), socket.NI_NAMEREQD)[0]
+        if name and name != ip:
+            return name
+    except OSError:
+        pass
+    try:
+        name = socket.getfqdn(ip)
+        if name and name != ip and not name.replace(".", "").isdigit():
+            return name
+    except OSError:
+        pass
+    return ip
+
+
+def list_smb_shares_smbclient(host: str, username: str, password: str,
+                              domain: str = "", guest: bool = False,
+                              timeout: int = 20) -> list[dict]:
+    """List disk shares via smbclient -L. Raises RuntimeError on failure."""
+    exe = find_smbclient()
+    if not exe:
+        raise RuntimeError("smbclient not found")
+    cmd = [exe, f"//{host}", "-L", host, "-g", "-m", "SMB3"]
+    env = os.environ.copy()
+    cred_path = None
+    if guest or username.lower() == "guest":
+        cmd.append("-N")
+    else:
+        ensure_smb_dirs()
+        cred_path = SMB_CREDS_DIR / f".scan-{os.getpid()}-{smb_slug(host, 'x')}"
+        lines = [f"username={username}\n", f"password={password}\n"]
+        if domain:
+            lines.append(f"domain={domain}\n")
+        fd = os.open(cred_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            os.write(fd, "".join(lines).encode())
+        finally:
+            os.close(fd)
+        cmd += ["-A", str(cred_path)]
+        if domain:
+            cmd += ["-W", domain]
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, env=env)
+    finally:
+        if cred_path is not None:
+            try:
+                cred_path.unlink()
+            except FileNotFoundError:
+                pass
+    out = (r.stdout or "") + ("\n" + r.stderr if r.stderr else "")
+    shares = _parse_smbclient_shares(out)
+    if shares:
+        return shares
+    err = (r.stderr or r.stdout or f"smbclient exited {r.returncode}").strip()
+    err = next((ln for ln in reversed(err.splitlines()) if ln.strip()), err)
+    if r.returncode != 0:
+        raise RuntimeError(err or "smbclient failed")
+    return []
+
+
+def _parse_smbclient_shares(text: str) -> list[dict]:
+    """Parse smbclient -L (-g or human) into [{name, comment, type}]."""
+    shares, seen = [], set()
+    for line in text.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        # -g: Disk|name|comment
+        if "|" in line and not line.lower().startswith("system|"):
+            parts = line.split("|", 2)
+            if len(parts) >= 2 and parts[0].lower() in {"disk", "ipc", "printer", "device"}:
+                kind, name = parts[0].lower(), parts[1].strip()
+                comment = parts[2].strip() if len(parts) > 2 else ""
+                if kind != "disk" or not name or name.endswith("$") or name in seen:
+                    continue
+                seen.add(name)
+                shares.append({"name": name, "comment": comment, "type": "disk"})
+                continue
+        # human table: "models    Disk    comment"
+        m = re.match(r"^(\S+)\s+(Disk|IPC|Printer|Device)\s*(.*)$", line, re.I)
+        if m and m.group(2).lower() == "disk":
+            name = m.group(1)
+            if name.lower() in {"sharename", "---------"} or name.endswith("$") or name in seen:
+                continue
+            seen.add(name)
+            shares.append({"name": name, "comment": m.group(3).strip(), "type": "disk"})
+    return shares
+
+
+def list_smb_shares_native(host: str, username: str, password: str,
+                           domain: str = "", guest: bool = False,
+                           timeout: float = 12) -> list[dict]:
+    """List disk shares with a minimal SMB2 + NTLMv2 + NetShareEnumAll client."""
+    return _SMB2ShareLister(host, username, password, domain, guest, timeout).list_shares()
+
+
+def list_smb_shares(host: str, username: str, password: str,
+                    domain: str = "", guest: bool = False) -> list[dict]:
+    """List disk shares on host. Tries smbclient, then a built-in SMB2 client."""
+    errors = []
+    if find_smbclient():
+        try:
+            return list_smb_shares_smbclient(host, username, password, domain, guest)
+        except Exception as e:
+            errors.append(f"smbclient: {e}")
+    try:
+        return list_smb_shares_native(host, username, password, domain, guest)
+    except Exception as e:
+        errors.append(f"builtin: {e}")
+    raise RuntimeError(" · ".join(errors) if errors else "share listing failed")
+
+
+class _SMB2ShareLister:
+    """Enough of SMB2/NTLM/MSRPC to call srvsvc NetShareEnumAll."""
+
+    SMB2_NEGOTIATE, SMB2_SESSION_SETUP, SMB2_TREE_CONNECT = 0, 1, 3
+    SMB2_CREATE, SMB2_CLOSE, SMB2_WRITE, SMB2_READ, SMB2_IOCTL = 5, 6, 9, 8, 11
+
+    def __init__(self, host, username, password, domain, guest, timeout):
+        self.host = host
+        self.username = "guest" if guest else username
+        self.password = "" if guest else password
+        self.domain = domain or ""
+        self.timeout = timeout
+        self.msg_id = 0
+        self.session_id = 0
+        self.tree_id = 0
+        self.sock = None
+
+    def list_shares(self) -> list[dict]:
+        self.sock = socket.create_connection((self.host, 445), self.timeout)
+        self.sock.settimeout(self.timeout)
+        try:
+            self._negotiate()
+            self._session_setup()
+            self._tree_connect(f"\\\\{self.host}\\IPC$")
+            fid = self._create_pipe("srvsvc")
+            try:
+                raw = self._rpc_net_share_enum(fid)
+            finally:
+                self._close(fid)
+            return self._parse_shares(raw)
+        finally:
+            try:
+                self.sock.close()
+            except OSError:
+                pass
+
+    def _send(self, cmd: int, body: bytes, flags: int = 0) -> bytes:
+        hdr = bytearray(64)
+        hdr[0:4] = b"\xfeSMB"
+        struct.pack_into("<H", hdr, 4, 64)
+        struct.pack_into("<H", hdr, 12, cmd)
+        struct.pack_into("<H", hdr, 14, 31)  # credit request
+        struct.pack_into("<I", hdr, 16, flags)
+        struct.pack_into("<Q", hdr, 24, self.msg_id)
+        struct.pack_into("<I", hdr, 36, self.tree_id)
+        struct.pack_into("<Q", hdr, 40, self.session_id)
+        self.msg_id += 1
+        msg = bytes(hdr) + body
+        nb = b"\x00" + len(msg).to_bytes(3, "big")
+        self.sock.sendall(nb + msg)
+        return self._recv()
+
+    def _recv(self) -> bytes:
+        hdr = self._recvall(4)
+        ln = int.from_bytes(hdr[1:], "big")
+        data = self._recvall(ln)
+        if data[0:4] not in (b"\xfeSMB", b"\xfdSMB"):
+            raise RuntimeError("not an SMB2 response")
+        status = struct.unpack_from("<I", data, 8)[0]
+        # STATUS_MORE_PROCESSING_REQUIRED is OK during NTLM
+        if status not in (0, 0xC0000016) and status != 0:
+            raise RuntimeError(f"SMB status 0x{status:08X}")
+        self.session_id = struct.unpack_from("<Q", data, 40)[0] or self.session_id
+        self.tree_id = struct.unpack_from("<I", data, 36)[0] or self.tree_id
+        return data
+
+    def _recvall(self, n: int) -> bytes:
+        buf = bytearray()
+        while len(buf) < n:
+            chunk = self.sock.recv(n - len(buf))
+            if not chunk:
+                raise RuntimeError("connection closed")
+            buf.extend(chunk)
+        return bytes(buf)
+
+    def _negotiate(self) -> None:
+        dialects = [0x0202, 0x0210, 0x0300, 0x0302]
+        body = struct.pack("<HHHH", 36, len(dialects), 1, 0)
+        body += struct.pack("<I", 0) + b"\x00" * 16 + struct.pack("<IHHxx", 0, 0, 0)
+        body += b"".join(struct.pack("<H", d) for d in dialects)
+        data = self._send(self.SMB2_NEGOTIATE, body)
+        status = struct.unpack_from("<I", data, 8)[0]
+        if status != 0:
+            raise RuntimeError(f"negotiate failed 0x{status:08X}")
+
+    def _session_setup_body(self, blob: bytes) -> bytes:
+        # StructureSize=25, Flags=0, SecurityMode=signing enabled (1),
+        # Capabilities=0, Channel=0, SecurityBufferOffset=88 (=64+24),
+        # SecurityBufferLength, PreviousSessionId=0, then blob.
+        return struct.pack("<HBBIIHHQ", 25, 0, 1, 0, 0, 88, len(blob), 0) + blob
+
+    def _session_setup(self) -> None:
+        type1 = self._ntlm_type1()
+        data = self._send(self.SMB2_SESSION_SETUP, self._session_setup_body(type1))
+        status = struct.unpack_from("<I", data, 8)[0]
+        if status != 0xC0000016:
+            raise RuntimeError(f"session setup type1 failed 0x{status:08X}")
+        blob = self._session_blob(data)
+        type3 = self._ntlm_type3(blob)
+        try:
+            data = self._send(self.SMB2_SESSION_SETUP, self._session_setup_body(type3))
+        except RuntimeError as e:
+            msg = str(e)
+            if "0xC000006D" in msg or "0xC0000022" in msg or "0xC000006A" in msg:
+                raise RuntimeError("logon failed (check username/password/domain)") from e
+            raise
+        status = struct.unpack_from("<I", data, 8)[0]
+        if status != 0:
+            raise RuntimeError("logon failed (check username/password/domain)")
+
+    def _session_blob(self, data: bytes) -> bytes:
+        body = data[64:]
+        if len(body) < 12:
+            raise RuntimeError("short session setup response")
+        # Response: StructureSize, SessionFlags, SecurityBufferOffset, SecurityBufferLength
+        off, length = struct.unpack_from("<HH", body, 4)
+        return data[off:off + length]
+
+    def _ntlm_type1(self) -> bytes:
+        # UNICODE | OEM | REQUEST_TARGET | NTLM | ALWAYS_SIGN | NTLM2 | 128 | 56
+        flags = 0x20088215
+        return b"NTLMSSP\x00" + struct.pack("<II", 1, flags) + b"\x00" * 16
+
+    def _ntlm_type3(self, type2: bytes) -> bytes:
+        idx = type2.find(b"NTLMSSP\x00")
+        if idx < 0:
+            raise RuntimeError("no NTLMSSP challenge from server")
+        type2 = type2[idx:]
+        if struct.unpack_from("<I", type2, 8)[0] != 2:
+            raise RuntimeError("unexpected NTLM message type")
+        tname_len, _, tname_off = struct.unpack_from("<HHI", type2, 12)
+        flags = struct.unpack_from("<I", type2, 20)[0]
+        chal = type2[24:32]
+        tlen, _, toff = struct.unpack_from("<HHI", type2, 40)
+        target_info = type2[toff:toff + tlen] if tlen and toff else b""
+        target_name = ""
+        if tname_len and tname_off:
+            target_name = type2[tname_off:tname_off + tname_len].decode("utf-16le", "ignore")
+        # When the user left domain blank, use the server's target name for NTLMv2.
+        domain = self.domain or target_name
+        domain_u = domain.encode("utf-16le")
+        user_u = self.username.encode("utf-16le")
+        host_u = os.uname().nodename.encode("utf-16le")[:32]
+        import hmac as _hmac
+        ntowf = _hmac.new(_md4(self.password.encode("utf-16le")),
+                          (self.username.upper() + domain.upper()).encode("utf-16le"),
+                          "md5").digest()
+        now = int((time.time() + 11644473600) * 10_000_000)
+        client_chal = os.urandom(8)
+        temp = (b"\x01\x01\x00\x00\x00\x00\x00\x00" + now.to_bytes(8, "little")
+                + client_chal + b"\x00\x00\x00\x00" + target_info + b"\x00\x00\x00\x00")
+        ntproof = _hmac.new(ntowf, chal + temp, "md5").digest()
+        nt_resp = ntproof + temp
+        lm_resp = b"\x00" * 24
+
+        def av(buf: bytes, off: int) -> bytes:
+            return struct.pack("<HHI", len(buf), len(buf), off)
+
+        base = 64
+        off = base
+        dom_h = av(domain_u, off); off += len(domain_u)
+        user_h = av(user_u, off); off += len(user_u)
+        host_h = av(host_u, off); off += len(host_u)
+        lm_h = av(lm_resp, off); off += len(lm_resp)
+        nt_h = av(nt_resp, off); off += len(nt_resp)
+        sess_h = av(b"", off)
+        payload = domain_u + user_u + host_u + lm_resp + nt_resp
+        flags_out = 0x20088215
+        return (b"NTLMSSP\x00" + struct.pack("<I", 3) + lm_h + nt_h + dom_h + user_h
+                + host_h + sess_h + struct.pack("<I", flags_out) + payload)
+
+    def _tree_connect(self, path: str) -> None:
+        path_u = path.encode("utf-16le")
+        # StructureSize=9, Flags=0, PathOffset=72 (=64+8), PathLength
+        body = struct.pack("<HHHH", 9, 0, 72, len(path_u)) + path_u
+        data = self._send(self.SMB2_TREE_CONNECT, body)
+        status = struct.unpack_from("<I", data, 8)[0]
+        if status != 0:
+            raise RuntimeError(f"tree connect failed 0x{status:08X}")
+
+    def _create_pipe(self, name: str) -> bytes:
+        name_u = ("\\" + name).encode("utf-16le")
+        # CREATE fixed part is 56 bytes (StructureSize 57 includes 1 buffer byte)
+        fixed = bytearray(56)
+        struct.pack_into("<H", fixed, 0, 57)
+        struct.pack_into("<B", fixed, 3, 0)          # RequestedOplockLevel none
+        struct.pack_into("<I", fixed, 4, 2)          # Impersonation Impersonation
+        struct.pack_into("<I", fixed, 24, 0x0012019b)  # DesiredAccess
+        struct.pack_into("<I", fixed, 36, 0x00000080)  # FileAttributes NORMAL
+        struct.pack_into("<I", fixed, 40, 0x00000007)  # ShareAccess
+        struct.pack_into("<I", fixed, 44, 0x00000001)  # CreateDisposition OPEN
+        struct.pack_into("<I", fixed, 48, 0x00000040)  # CreateOptions NON_DIRECTORY
+        struct.pack_into("<H", fixed, 52, 120)       # NameOffset = 64+56
+        struct.pack_into("<H", fixed, 54, len(name_u))
+        data = self._send(self.SMB2_CREATE, bytes(fixed) + name_u)
+        status = struct.unpack_from("<I", data, 8)[0]
+        if status != 0:
+            raise RuntimeError(f"open srvsvc failed 0x{status:08X}")
+        # FileId is at offset 0x40 within the CREATE response body
+        return data[64 + 0x40:64 + 0x50]
+
+    def _close(self, fid: bytes) -> None:
+        body = struct.pack("<HHI", 24, 0, 0) + fid
+        try:
+            self._send(self.SMB2_CLOSE, body)
+        except RuntimeError:
+            pass
+
+    def _ioctl_pipe(self, fid: bytes, payload: bytes) -> bytes:
+        fixed = bytearray(56)
+        struct.pack_into("<H", fixed, 0, 57)
+        struct.pack_into("<I", fixed, 4, 0x0011C017)  # FSCTL_PIPE_TRANSCEIVE
+        fixed[8:24] = fid
+        struct.pack_into("<I", fixed, 24, 64 + 56)    # InputOffset
+        struct.pack_into("<I", fixed, 28, len(payload))
+        struct.pack_into("<I", fixed, 44, 0x10000)    # MaxOutputResponse
+        data = self._send(self.SMB2_IOCTL, bytes(fixed) + payload)
+        status = struct.unpack_from("<I", data, 8)[0]
+        if status != 0:
+            raise RuntimeError(f"pipe ioctl failed 0x{status:08X}")
+        body = data[64:]
+        out_off, out_len = struct.unpack_from("<II", body, 32)
+        return data[out_off:out_off + out_len]
+
+    def _rpc_net_share_enum(self, fid: bytes) -> bytes:
+        uuid = struct.pack("<IHH", 0x4B324FC8, 0x1670, 0x01D3) + bytes.fromhex("12785a47bf6ee188")
+        transfer = struct.pack("<IHH", 0x8A885D04, 0x1CEB, 0x11C9) + bytes.fromhex("9fe808002b104860")
+        elem = (struct.pack("<HBB", 0, 1, 0) + uuid + struct.pack("<II", 3, 0)
+                + transfer + struct.pack("<II", 2, 0))
+        ctxlist = struct.pack("<BBH", 1, 0, 0) + elem
+        mid = struct.pack("<HHI", 4280, 4280, 0) + ctxlist
+        frag_len = 16 + len(mid)
+        bind_pdu = (struct.pack("<BBBB", 5, 0, 11, 3) + b"\x10\x00\x00\x00"
+                    + struct.pack("<HH", frag_len, 0) + struct.pack("<I", 1) + mid)
+        self._ioctl_pipe(fid, bind_pdu)
+
+        server = (f"\\\\{self.host}").encode("utf-16le") + b"\x00\x00"
+        nchars = len(server) // 2
+        ref = 0x00020000
+        stub = bytearray()
+        stub += struct.pack("<I", ref)
+        stub += struct.pack("<III", nchars, 0, nchars) + server
+        stub += b"\x00" * ((4 - (len(stub) % 4)) % 4)
+        stub += struct.pack("<I", 1)            # level
+        stub += struct.pack("<I", ref + 4)      # ctr*
+        stub += struct.pack("<I", 1)            # union arm = 1
+        stub += struct.pack("<I", ref + 8)      # container*
+        stub += struct.pack("<I", 0)            # entries
+        stub += struct.pack("<I", 0)            # array*
+        stub += struct.pack("<I", 0xFFFFFFFF)   # prefered_max_length
+        stub += struct.pack("<I", ref + 12)     # resume*
+        stub += struct.pack("<I", 0)
+        mid = struct.pack("<IHH", len(stub), 0, 15) + stub
+        frag_len = 16 + len(mid)
+        req = (struct.pack("<BBBB", 5, 0, 0, 3) + b"\x10\x00\x00\x00"
+               + struct.pack("<HH", frag_len, 0) + struct.pack("<I", 2) + mid)
+        return self._ioctl_pipe(fid, req)
+
+    def _parse_shares(self, raw: bytes) -> list[dict]:
+        """Extract disk share names from a NetShareEnumAll response."""
+        # Skip RPC header; stub usually starts around offset 24.
+        shares, seen = [], set()
+        data = raw
+        # Proper-ish NDR walk: look for SHARE_INFO_1 entries (name*, type, remark*)
+        # Fall back to UTF-16LE string harvest filtered to non-$ names.
+        i = 0
+        candidates = []
+        while i + 4 < len(data):
+            if i % 2:
+                i += 1
+                continue
+            chars, j = [], i
+            while j + 1 < len(data):
+                code = data[j] | (data[j + 1] << 8)
+                if code == 0:
+                    break
+                if code < 32 or code > 126:
+                    chars = []
+                    break
+                chars.append(chr(code))
+                j += 2
+            if 1 <= len(chars) <= 80 and chars[0].isalnum():
+                candidates.append(("".join(chars), i))
+                i = j + 2
+            else:
+                i += 2
+        for name, _ in candidates:
+            if (name in seen or name.endswith("$")
+                    or name.lower() in {"disk", "ipc", "printer", "device", "sharename"}
+                    or not re.fullmatch(r"[A-Za-z0-9._ -]+", name)
+                    or re.fullmatch(r"[0-9A-Fa-f-]{36}", name)):
+                continue
+            # Skip the server UNC we sent (\\host)
+            if name.startswith("\\\\") or name == self.host:
+                continue
+            seen.add(name)
+            shares.append({"name": name, "comment": "", "type": "disk"})
+        return shares
+
+
+def discover_smb_shares(username: str, password: str, domain: str = "",
+                        guest: bool = False, host: str | None = None,
+                        progress=None, cancel: threading.Event | None = None) -> list[dict]:
+    """
+    Find SMB disk shares. If host is set, list that host only; otherwise scan
+    local subnets for port 445 and list shares on each host that accepts the
+    credentials. Returns [{host, label, name, comment, unc}, ...].
+    """
+    if cancel is None:
+        cancel = threading.Event()
+    if host:
+        hosts = [host.strip()]
+        if progress:
+            progress(f"listing shares on {host}…")
+    else:
+        if progress:
+            progress("scanning LAN for SMB hosts…")
+        hosts = scan_smb_hosts(progress=lambda d, t, n: progress and progress(
+            f"scanning LAN… {d}/{t} probed, {n} SMB host{'s' * (n != 1)}"), cancel=cancel)
+        if cancel.is_set():
+            return []
+        if not hosts:
+            return []
+        if progress:
+            progress(f"found {len(hosts)} SMB host{'s' * (len(hosts) != 1)}; listing shares…")
+
+    results, errors = [], []
+    for i, h in enumerate(hosts):
+        if cancel.is_set():
+            break
+        label = smb_host_label(h)
+        if progress:
+            progress(f"listing //{label} ({i + 1}/{len(hosts)})…")
+        try:
+            shares = list_smb_shares(h, username, password, domain, guest)
+        except Exception as e:
+            errors.append(f"{label}: {e}")
+            continue
+        for s in shares:
+            results.append({
+                "host": h,
+                "label": label,
+                "name": s["name"],
+                "comment": s.get("comment") or "",
+                "unc": smb_unc(label if label != h else h, s["name"]),
+            })
+    if not results and errors:
+        raise RuntimeError("No shares found. " + " · ".join(errors[:3]))
+    return results
+
+
 # ─── moving and deleting ─────────────────────────────────────────────────────
 
 class Cancelled(Exception):
@@ -1382,19 +2205,63 @@ class DiskCard(Vertical):
         yield StackBar(rows=2, classes="card-bar")
         yield Static(classes="card-legend")
         yield Static(classes="card-models")
+        with Horizontal(classes="card-actions"):
+            yield Button("Mount", classes="smb-mount", variant="primary")
+            yield Button("Unmount", classes="smb-unmount")
+            yield Button("Forget", classes="smb-forget", variant="error")
 
     def set_data(self, disk: Disk, models: list[Model]) -> None:
         self.disk = disk
         p = palette(self.app)
+        offline = not disk.online
+        self.set_class(offline, "offline")
+        self.set_class(disk.is_smb, "smb")
+        title = disk.unc or disk.mount
+        self.border_title = f" {title} "
+        actions = self.query_one(".card-actions")
+        mount_btn = self.query_one(".smb-mount", Button)
+        unmount_btn = self.query_one(".smb-unmount", Button)
+        forget_btn = self.query_one(".smb-forget", Button)
+        show_actions = disk.is_smb and (disk.managed or disk.smb_id or offline)
+        actions.display = show_actions
+        if show_actions:
+            mount_btn.display = offline
+            unmount_btn.display = not offline
+            forget_btn.display = bool(disk.smb_id or offline)
+
+        if offline:
+            self.border_subtitle = " offline "
+            self.set_class(False, "crit")
+            self.set_class(False, "warn")
+            host_share = disk.unc or disk.device
+            self.query_one(".card-sub", Static).update(
+                Text(f"{host_share} · saved SMB share", style=p.muted, no_wrap=True, overflow="ellipsis"))
+            self.query_one(StackBar).display = False
+            self.query_one(".card-legend", Static).update(Text(""))
+            t = Text(no_wrap=True, overflow="ellipsis")
+            t.append("Not mounted. ", style=p.muted)
+            t.append("Mount", style=f"bold {p.accent}")
+            t.append(" to scan it for models, or ", style=p.muted)
+            t.append("Forget", style=f"bold {p.err}")
+            t.append(" to drop the saved entry.", style=p.muted)
+            self.query_one(".card-models", Static).update(t)
+            return
+
+        self.query_one(StackBar).display = True
         frac = disk.frac
         msize = min(model_bytes(models), disk.used)
-        self.border_title = f" {disk.mount} "
         self.border_subtitle = f" {frac * 100:.0f}% used · {human(disk.free)} free "
         self.set_class(frac >= 0.9, "crit")
         self.set_class(0.75 <= frac < 0.9, "warn")
+        if disk.is_smb:
+            sub = f"{disk.unc or disk.device} · {disk.fstype}"
+            if disk.label:
+                sub += f" · {disk.label}"
+            sub += f" · {short_path(disk.mount)}"
+        else:
+            sub = f"{disk.device} · {disk.fstype}" + (f" · {disk.label}" if disk.label else "")
         self.query_one(".card-sub", Static).update(
-            Text(f"{disk.device} · {disk.fstype}" + (f" · {disk.label}" if disk.label else ""),
-                 style=p.muted, no_wrap=True, overflow="ellipsis"))
+            Text(sub, style=p.muted, no_wrap=True, overflow="ellipsis"))
         self.query_one(StackBar).set(
             [(msize, p.accent, "█"), (disk.used - msize, p.secondary, "█"), (disk.free, p.track, "░")],
             disk.used + disk.free)
@@ -1413,6 +2280,18 @@ class DiskCard(Vertical):
             t.append("no models found here", style=p.muted)
         self.query_one(".card-models", Static).update(t)
 
+    @on(Button.Pressed, ".smb-mount")
+    def _mount(self) -> None:
+        self.app.action_smb_mount_saved(self.disk)
+
+    @on(Button.Pressed, ".smb-unmount")
+    def _unmount(self) -> None:
+        self.app.action_smb_unmount(self.disk)
+
+    @on(Button.Pressed, ".smb-forget")
+    def _forget(self) -> None:
+        self.app.action_smb_forget(self.disk)
+
 
 class StorageView(VerticalScroll):
     def compose(self) -> ComposeResult:
@@ -1421,35 +2300,49 @@ class StorageView(VerticalScroll):
             yield StackBar(rows=1, id="overview-bar")
             yield Static(id="overview-legend")
             yield Static(id="overview-alerts")
+            with Horizontal(id="overview-actions"):
+                yield Button("Add SMB share…", id="add-smb", variant="primary")
         yield Vertical(id="cards")
 
     def on_resize(self) -> None:
         self.query_one("#cards").styles.grid_size_columns = 2 if self.size.width >= 130 else 1
 
+    @on(Button.Pressed, "#add-smb")
+    def _add_smb(self) -> None:
+        self.app.action_smb_add()
+
     def refresh_data(self, disks: list[Disk], models: list[Model], scanning: bool) -> None:
         p = palette(self.app)
         cards = self.query_one("#cards")
-        existing = {c.disk.dev: c for c in cards.query(DiskCard)}
-        if set(existing) != {d.dev for d in disks}:
+        # Key by mount path so offline SMB cards (synthetic negative st_dev) stay stable.
+        existing = {c.disk.mount: c for c in cards.query(DiskCard)}
+        wanted = {d.mount: d for d in disks}
+        if set(existing) != set(wanted):
             cards.remove_children()
-            existing = {d.dev: DiskCard(d) for d in disks}
+            existing = {d.mount: DiskCard(d) for d in disks}
             cards.mount(*existing.values())
             self.call_after_refresh(self.refresh_data, disks, models, scanning)
             return
         for d in disks:
-            existing[d.dev].set_data(d, [m for m in models if m.dev == d.dev])
+            existing[d.mount].set_data(d, [m for m in models if d.online and m.dev == d.dev])
 
-        used = sum(d.used for d in disks)
-        free = sum(d.free for d in disks)
-        msize = min(model_bytes([m for m in models if any(m.dev == d.dev for d in disks)]), used)
+        online = [d for d in disks if d.online]
+        used = sum(d.used for d in online)
+        free = sum(d.free for d in online)
+        msize = min(model_bytes([m for m in models if any(m.dev == d.dev for d in online)]), used)
         self.query_one("#overview").border_title = " All storage "
         head = Text()
         head.append(human(used + free), style=f"bold {p.fg}")
-        head.append(f" across {len(disks)} filesystems   ", style=p.muted)
-        head.append(f"{used / ((used + free) or 1) * 100:.0f}% used", style=f"bold {level_style(p, used / ((used + free) or 1))}")
+        n_fs = len(online)
+        head.append(f" across {n_fs} filesystem{'s' * (n_fs != 1)}   ", style=p.muted)
+        head.append(f"{used / ((used + free) or 1) * 100:.0f}% used",
+                    style=f"bold {level_style(p, used / ((used + free) or 1))}")
         head.append("   ·   ", style=p.muted)
         head.append(f"{len(models)} models", style=f"bold {p.accent}")
         head.append(f" taking {human(msize)}", style=p.fg)
+        offline_n = sum(1 for d in disks if not d.online)
+        if offline_n:
+            head.append(f"   ·   {offline_n} SMB offline", style=p.muted)
         if scanning:
             head.append("   (scanning…)", style=f"italic {p.muted}")
         self.query_one("#overview-head", Static).update(head)
@@ -1458,7 +2351,7 @@ class StorageView(VerticalScroll):
         self.query_one("#overview-legend", Static).update(legend(p, [
             ("models", msize, p.accent), ("other", used - msize, p.secondary), ("free", free, p.track)]))
         alerts = Text()
-        for d in disks:
+        for d in online:
             if d.frac >= 0.9:
                 if alerts:
                     alerts.append("\n")
@@ -1769,7 +2662,7 @@ class MoveView(ModelList):
         width = max(20, width)
         opts = []
         for d in self.app.disks:
-            if d.mount in NO_SCAN_MOUNTS:
+            if not d.online or d.mount in NO_SCAN_MOUNTS:
                 continue
             incoming = sum(m.size for m in sel if m.dev != d.dev and m.source != "ollama")
             fits = d.free - incoming > FREE_MARGIN
@@ -1994,6 +2887,293 @@ class CleanupView(ModelList):
 
 # ─── modal screens ───────────────────────────────────────────────────────────
 
+def fit_modal(screen: ModalScreen, body_id: str, shell_id: str | None = None,
+              title_id: str | None = None, buttons_id: str | None = None,
+              chrome_rows: int = 10) -> None:
+    """Cap a modal's scroll body so the dialog fits the terminal with a scrollbar.
+
+    Uses measured title/button heights when those ids are given; otherwise falls
+    back to chrome_rows for padding, footer and margins. `shell_id` is accepted
+    for call-site clarity but the shell keeps its CSS max-height: 90%.
+    """
+    try:
+        body = screen.query_one(body_id)
+    except Exception:
+        return
+    term_h = screen.app.size.height
+    # Leave a one-row margin so centering cannot push the footer past the edge.
+    budget = max(8, term_h - 2)
+    used = chrome_rows
+    for wid in (title_id, buttons_id):
+        if not wid:
+            continue
+        try:
+            used += max(1, screen.query_one(wid).size.height)
+        except Exception:
+            used += 2
+    # Shell border/padding (≈2+2) and the gap above the button row.
+    used += 5
+    body.styles.max_height = max(5, budget - used)
+
+
+class SmbMountScreen(ModalScreen[dict | list | None]):
+    """Add an SMB share: enter credentials, find shares on the LAN, mount selected.
+
+    password_only=True keeps the old remount dialog (host/share fixed, ask for password).
+    """
+
+    BINDINGS = [Binding("escape", "cancel", "Cancel")]
+
+    def __init__(self, preset: dict | None = None, password_only: bool = False):
+        super().__init__()
+        self.preset = preset or {}
+        self.password_only = password_only
+        self._found: list[dict] = []
+        self._scanning = False
+        self._cancel = threading.Event()
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="smb-dialog"):
+            yield Label(
+                "Mount saved SMB share" if self.password_only else "Add SMB share",
+                id="smb-title")
+            with VerticalScroll(id="smb-body"):
+                yield Static(id="smb-hint")
+                if self.password_only:
+                    yield Label("Host / IP")
+                    yield Input(value=self.preset.get("host", ""), id="smb-host")
+                    yield Label("Share name")
+                    yield Input(value=self.preset.get("share", ""), id="smb-share")
+                yield Label("Username")
+                yield Input(value=self.preset.get("username", os.environ.get("USER", "")),
+                            placeholder="user (or guest)", id="smb-user")
+                yield Label("Password")
+                yield Input(password=True, placeholder="leave blank for guest / saved creds",
+                            id="smb-pass")
+                yield Label("Domain / workgroup (optional)")
+                yield Input(value=self.preset.get("domain", ""), placeholder="WORKGROUP",
+                            id="smb-domain")
+                if not self.password_only:
+                    yield Label("Host / IP (optional — leave blank to scan the LAN)")
+                    yield Input(value=self.preset.get("host", ""),
+                                placeholder="blank = scan LAN, or nas.local / 192.168.1.10",
+                                id="smb-host")
+                with Horizontal(id="smb-checks"):
+                    yield Checkbox("Read-only", value=bool(self.preset.get("ro")), id="smb-ro")
+                    yield Checkbox("Remount on startup", value=self.preset.get("auto", True),
+                                   id="smb-auto")
+                    yield Checkbox("Guest (no password)", value=bool(self.preset.get("guest")),
+                                   id="smb-guest")
+                if not self.password_only:
+                    with Horizontal(id="smb-scan-row"):
+                        yield Button("Find shares", id="smb-scan", variant="primary")
+                        yield Static(id="smb-scan-status")
+                    yield Label("Shares found (space to select)")
+                    yield SelectionList(id="smb-results")
+                yield Static(id="smb-error")
+            with Horizontal(id="smb-buttons"):
+                yield Button("Cancel", id="smb-cancel")
+                if self.password_only:
+                    yield Button("Mount", id="smb-ok", variant="primary")
+                else:
+                    yield Button("Mount selected", id="smb-ok", variant="primary")
+
+    def _fit(self) -> None:
+        fit_modal(self, "#smb-body", "#smb-dialog", "#smb-title", "#smb-buttons", chrome_rows=2)
+
+    def on_mount(self) -> None:
+        self.call_after_refresh(self._fit)
+        p = palette(self.app)
+        if self.password_only:
+            for wid in ("smb-host", "smb-share", "smb-user", "smb-domain"):
+                try:
+                    self.query_one(f"#{wid}", Input).disabled = True
+                except Exception:
+                    pass
+            self.query_one("#smb-ro", Checkbox).disabled = True
+            self.query_one("#smb-auto", Checkbox).disabled = True
+            self.query_one("#smb-guest", Checkbox).disabled = True
+            hint = "Saved credentials are missing or rejected. Enter the password to remount."
+            self.query_one("#smb-pass", Input).focus()
+        else:
+            hint = ("Enter username and password, then Find shares. "
+                    "Leave host blank to scan the LAN for SMB servers. "
+                    "Uses mount.cifs; credentials stored mode 0600.")
+            if not find_smbclient():
+                hint += " Tip: install smbclient for more reliable share listing."
+            self.query_one("#smb-user", Input).focus()
+            self.query_one("#smb-results", SelectionList).border_title = " Shares "
+        if not find_mount_cifs():
+            hint = "mount.cifs not found — install the cifs-utils package first."
+            self.query_one("#smb-ok", Button).disabled = True
+            if not self.password_only:
+                self.query_one("#smb-scan", Button).disabled = True
+        self.query_one("#smb-hint", Static).update(Text(hint, style=p.muted))
+
+    def on_resize(self) -> None:
+        self.call_after_refresh(self._fit)
+
+    def _error(self, msg: str) -> None:
+        p = palette(self.app)
+        self.query_one("#smb-error", Static).update(Text(msg, style=f"bold {p.err}") if msg else Text(""))
+
+    def _status(self, msg: str) -> None:
+        p = palette(self.app)
+        self.query_one("#smb-scan-status", Static).update(Text(msg, style=p.muted) if msg else Text(""))
+
+    def _creds(self) -> tuple[str, str, str, bool] | None:
+        user = self.query_one("#smb-user", Input).value.strip()
+        password = self.query_one("#smb-pass", Input).value
+        domain = self.query_one("#smb-domain", Input).value.strip()
+        guest = self.query_one("#smb-guest", Checkbox).value or user.lower() == "guest"
+        if not guest and not password and not self.password_only:
+            self._error("Password required (or tick Guest).")
+            return None
+        return user or ("guest" if guest else os.environ.get("USER", "")), password, domain, guest
+
+    @on(Checkbox.Changed, "#smb-guest")
+    def _guest(self, event: Checkbox.Changed) -> None:
+        self.query_one("#smb-pass", Input).disabled = event.value
+        if event.value:
+            self.query_one("#smb-user", Input).value = "guest"
+
+    @on(Button.Pressed, "#smb-scan")
+    def _scan(self) -> None:
+        if self._scanning:
+            self._cancel.set()
+            return
+        creds = self._creds()
+        if not creds:
+            return
+        user, password, domain, guest = creds
+        host = self.query_one("#smb-host", Input).value.strip() or None
+        self._error("")
+        self._scanning = True
+        self._cancel = threading.Event()
+        self.query_one("#smb-scan", Button).label = "Stop"
+        self._status("starting…")
+        self.query_one("#smb-results", SelectionList).clear_options()
+        self._found = []
+        self._scan_worker(user, password, domain, guest, host)
+
+    @work(thread=True, exclusive=True, group="smb-scan")
+    def _scan_worker(self, user, password, domain, guest, host) -> None:
+        def progress(msg: str) -> None:
+            try:
+                self.app.call_from_thread(self._status, msg)
+            except RuntimeError:
+                pass
+        try:
+            found = discover_smb_shares(user, password, domain, guest, host,
+                                        progress=progress, cancel=self._cancel)
+            err = None
+        except Exception as e:
+            found, err = [], str(e)
+        try:
+            self.app.call_from_thread(self._scan_done, found, err)
+        except RuntimeError:
+            pass
+
+    def _scan_done(self, found: list[dict], err: str | None) -> None:
+        self._scanning = False
+        self.query_one("#smb-scan", Button).label = "Find shares"
+        if err:
+            self._status("")
+            self._error(err)
+            return
+        self._found = found
+        sl = self.query_one("#smb-results", SelectionList)
+        sl.clear_options()
+        if not found:
+            self._status("no disk shares found")
+            self._error("No disk shares found with those credentials.")
+            return
+        for i, s in enumerate(found):
+            label = s["unc"]
+            if s.get("comment"):
+                label += f"  —  {s['comment']}"
+            if s.get("label") and s["label"] != s["host"]:
+                label += f"  ({s['host']})"
+            sl.add_option(Selection(label, i, initial_state=False))
+        # Pre-select shares that aren't already mounted/saved
+        existing = {smb_unc(e["host"], e["share"]) for e in load_smb_shares(self.app.config)}
+        existing |= {d.unc for d in self.app.disks if d.unc}
+        for i, s in enumerate(found):
+            # also match by host IP unc forms
+            unc_ip = smb_unc(s["host"], s["name"])
+            if s["unc"] not in existing and unc_ip not in existing:
+                try:
+                    sl.select(i)
+                except Exception:
+                    pass
+        self._status(f"{len(found)} share{'s' * (len(found) != 1)} — select and Mount")
+        self._error("")
+        self.call_after_refresh(self._fit)
+
+    def _entry_from_share(self, share: dict, user: str, password: str,
+                          domain: str, guest: bool) -> dict:
+        host = share["host"]
+        name = share["name"]
+        return {
+            "id": smb_id_for(host, name),
+            "host": host,
+            "share": name,
+            "username": user,
+            "domain": domain,
+            "ro": self.query_one("#smb-ro", Checkbox).value,
+            "auto": self.query_one("#smb-auto", Checkbox).value,
+            "guest": guest,
+            "mount": str(SMB_MNT_DIR / smb_slug(host, name)),
+            "password": password,
+        }
+
+    @on(Button.Pressed, "#smb-ok")
+    def _ok(self) -> None:
+        if self.password_only:
+            host = self.preset.get("host", "")
+            share = self.preset.get("share", "")
+            user = self.preset.get("username") or self.query_one("#smb-user", Input).value.strip()
+            password = self.query_one("#smb-pass", Input).value
+            domain = self.preset.get("domain") or self.query_one("#smb-domain", Input).value.strip()
+            guest = bool(self.preset.get("guest"))
+            if not guest and not password:
+                self._error("Password required.")
+                return
+            sid = self.preset.get("id") or smb_id_for(host, share)
+            self.dismiss({
+                "id": sid, "host": host, "share": share, "username": user,
+                "domain": domain, "ro": bool(self.preset.get("ro")),
+                "auto": self.preset.get("auto", True), "guest": guest,
+                "mount": self.preset.get("mount") or str(SMB_MNT_DIR / smb_slug(host, share)),
+                "password": password,
+            })
+            return
+
+        creds = self._creds()
+        if not creds:
+            return
+        user, password, domain, guest = creds
+        sl = self.query_one("#smb-results", SelectionList)
+        selected = list(sl.selected)
+        if not selected:
+            # Allow manual host+share via typing share into host field? Fall back:
+            # if user typed host and we have exactly the host field, require a scan selection.
+            self._error("Find shares first, then select one or more to mount.")
+            return
+        entries = [self._entry_from_share(self._found[i], user, password, domain, guest)
+                   for i in selected if isinstance(i, int) and 0 <= i < len(self._found)]
+        if not entries:
+            self._error("No valid shares selected.")
+            return
+        self.dismiss(entries if len(entries) > 1 else entries[0])
+
+    @on(Button.Pressed, "#smb-cancel")
+    def action_cancel(self) -> None:
+        if self._scanning:
+            self._cancel.set()
+        self.dismiss(None)
+
+
 class ConfirmScreen(ModalScreen[bool]):
     BINDINGS = [Binding("escape", "cancel", "Cancel")]
 
@@ -2012,8 +3192,15 @@ class ConfirmScreen(ModalScreen[bool]):
                 if self.can_confirm:
                     yield Button(self.confirm, id="ok", variant=self.variant)
 
+    def _fit(self) -> None:
+        fit_modal(self, "#dialog-body", "#dialog", "#dialog-title", "#dialog-buttons", chrome_rows=2)
+
     def on_mount(self) -> None:
+        self.call_after_refresh(self._fit)
         self.query_one("#cancel", Button).focus()
+
+    def on_resize(self) -> None:
+        self.call_after_refresh(self._fit)
 
     @on(Button.Pressed, "#ok")
     def _ok(self) -> None:
@@ -2040,12 +3227,22 @@ class OpScreen(ModalScreen[None]):
     def compose(self) -> ComposeResult:
         with Vertical(id="op"):
             yield Label(self.title_text, id="op-title")
-            yield Static(id="op-current")
-            yield ProgressBar(total=self.total, show_eta=False, id="op-bar")
-            yield Static(id="op-stats")
-            yield RichLog(id="op-log", wrap=True, markup=False)
+            with VerticalScroll(id="op-body"):
+                yield Static(id="op-current")
+                yield ProgressBar(total=self.total, show_eta=False, id="op-bar")
+                yield Static(id="op-stats")
+                yield RichLog(id="op-log", wrap=True, markup=False)
             with Horizontal(id="op-buttons"):
                 yield Button("Cancel", id="op-cancel", variant="warning")
+
+    def _fit(self) -> None:
+        fit_modal(self, "#op-body", "#op", "#op-title", "#op-buttons", chrome_rows=2)
+
+    def on_mount(self) -> None:
+        self.call_after_refresh(self._fit)
+
+    def on_resize(self) -> None:
+        self.call_after_refresh(self._fit)
 
     def set_current(self, text: str) -> None:
         self.query_one("#op-current", Static).update(Text(text, style="bold", no_wrap=True, overflow="ellipsis"))
@@ -2111,13 +3308,21 @@ class DirPicker(ModalScreen[str | None]):
     def compose(self) -> ComposeResult:
         with Vertical(id="picker"):
             yield Label(f"Choose a folder under {self.root}", id="picker-title")
-            yield DirsOnly(self.root, id="picker-tree")
+            with VerticalScroll(id="picker-body"):
+                yield DirsOnly(self.root, id="picker-tree")
             with Horizontal(id="picker-buttons"):
                 yield Button("Cancel", id="cancel")
                 yield Button("Use this folder", id="use", variant="primary")
 
+    def _fit(self) -> None:
+        fit_modal(self, "#picker-body", "#picker", "#picker-title", "#picker-buttons", chrome_rows=2)
+
     def on_mount(self) -> None:
+        self.call_after_refresh(self._fit)
         self.query_one(DirsOnly).focus()
+
+    def on_resize(self) -> None:
+        self.call_after_refresh(self._fit)
 
     @on(Button.Pressed, "#use")
     def _use(self) -> None:
@@ -2147,8 +3352,14 @@ DiskCard { height: auto; border: round $secondary; border-title-color: $foregrou
            border-title-style: bold; border-subtitle-color: $success; padding: 0 1; margin-bottom: 1; }
 DiskCard.warn { border: round $warning; border-subtitle-color: $warning; }
 DiskCard.crit { border: round $error; border-subtitle-color: $error; }
+DiskCard.offline { border: round $panel-lighten-1; border-subtitle-color: $text-muted; }
+DiskCard.smb { border-title-color: $accent; }
 .card-bar { margin: 1 0 0 0; }
 .card-models { margin-top: 1; }
+.card-actions { height: auto; margin-top: 1; display: none; }
+.card-actions Button { margin-right: 1; min-width: 10; }
+#overview-actions { height: auto; margin-top: 1; }
+#overview-actions Button { min-width: 18; }
 
 ModelList { height: 1fr; }
 ModelList .body { height: 1fr; }
@@ -2162,7 +3373,6 @@ ModelList .details { height: 6; border: round $panel; padding: 0 1; }
 
 #move-side { width: 46; height: 1fr; margin: 1 0 0 1; border: round $panel; padding: 0 1; }
 #move-side .side-title { margin-top: 1; color: $primary; text-style: bold; }
-#dest-disks { height: auto; border: none; padding: 0; background: $surface; }
 #dest-row { height: auto; }
 #dest-path { width: 1fr; }
 #browse { min-width: 5; width: 5; }
@@ -2176,18 +3386,90 @@ ModelList .details { height: 6; border: round $panel; padding: 0 1; }
 #clean-bar { height: 3; }
 #clean-summary { width: 1fr; height: 3; content-align: left middle; padding: 0 1; }
 
-ConfirmScreen, OpScreen, DirPicker { align: center middle; background: $background 70%; }
-#dialog, #op, #picker { width: 100; max-width: 95%; height: auto; max-height: 90%;
-                        border: round $primary; background: $surface; padding: 1 2; }
-#dialog-title, #op-title, #picker-title { text-style: bold; color: $primary; margin-bottom: 1; }
-#dialog-body { height: auto; max-height: 30; }
-#dialog-buttons, #op-buttons, #picker-buttons { height: auto; align-horizontal: right; margin-top: 1; }
-#dialog-buttons Button, #picker-buttons Button { margin-left: 2; }
-#op-bar { margin: 1 0; }
+ConfirmScreen, OpScreen, DirPicker, SmbMountScreen {
+    align: center middle;
+    background: $background 70%;
+}
+/*
+ * Modal shell: content-sized, clipped to the terminal. Title + buttons stay
+ * fixed; the inner *-body VerticalScroll gets a max-height from fit_modal()
+ * so it grows a scrollbar instead of painting off-screen.
+ */
+#dialog, #op, #picker, #smb-dialog {
+    width: 100;
+    max-width: 95%;
+    height: auto;
+    max-height: 90%;
+    border: round $primary;
+    background: $surface;
+    padding: 1 2;
+    overflow: hidden;
+}
+#dialog-title, #op-title, #picker-title, #smb-title {
+    height: auto;
+    text-style: bold;
+    color: $primary;
+    margin-bottom: 1;
+}
+#dialog-body, #op-body, #smb-body {
+    height: auto;
+    overflow-x: hidden;
+    overflow-y: auto;
+    scrollbar-gutter: stable;
+}
+#dialog-buttons, #op-buttons, #picker-buttons, #smb-buttons {
+    height: auto;
+    align-horizontal: right;
+    margin-top: 1;
+}
+#dialog-buttons Button, #picker-buttons Button, #smb-buttons Button { margin-left: 2; }
+
+#smb-dialog { width: 110; max-width: 96%; }
+#smb-body Label { margin-top: 1; color: $text-muted; }
+#smb-body Input { width: 100%; }
+#smb-hint, #smb-error { height: auto; margin-top: 1; }
+#smb-checks { height: auto; margin-top: 1; }
+#smb-checks Checkbox { margin-right: 2; }
+#smb-scan-row { height: auto; margin-top: 1; }
+#smb-scan { min-width: 16; }
+#smb-scan-status { width: 1fr; height: 3; content-align: left middle; padding: 0 1; }
+#smb-results {
+    height: auto;
+    min-height: 4;
+    max-height: 8;
+    margin-top: 1;
+    border: round $panel;
+    overflow-y: auto;
+}
+
+#op-bar { margin: 1 0; height: auto; }
 #op-bar Bar { width: 1fr; }
-#op-log { height: 10; border: round $panel; margin-top: 1; }
-#picker { height: 80%; }
-#picker-tree { height: 1fr; border: round $panel; }
+#op-log {
+    height: auto;
+    min-height: 4;
+    max-height: 8;
+    border: round $panel;
+    margin-top: 1;
+}
+
+#picker { width: 100; height: 80%; max-height: 90%; }
+#picker-body {
+    height: 1fr;
+    overflow-x: hidden;
+    overflow-y: auto;
+    scrollbar-gutter: stable;
+}
+#picker-tree { height: 1fr; min-height: 8; border: round $panel; }
+
+#dest-disks {
+    height: 1fr;
+    min-height: 5;
+    overflow-x: hidden;
+    overflow-y: auto;
+    border: none;
+    padding: 0;
+    background: $surface;
+}
 """
 
 
@@ -2198,6 +3480,7 @@ class ModelSpace(App):
         Binding("1", "show_tab('storage')", "Storage"),
         Binding("2", "show_tab('move')", "Move"),
         Binding("3", "show_tab('cleanup')", "Clean up"),
+        Binding("s", "smb_add", "Add SMB"),
         Binding("r", "rescan", "Rescan"),
         Binding("q", "quit", "Quit"),
     ]
@@ -2206,13 +3489,14 @@ class ModelSpace(App):
         super().__init__()
         self.args = args
         self.models: list[Model] = []
-        self.disks: list[Disk] = get_disks()
         self.config = load_json(CONFIG_FILE, {})
+        self.disks: list[Disk] = disks_with_smb(self.config)
         self.scanning = False
         self.scanned_at = 0.0
         self.scan_note = ""
         self.cancel = threading.Event()
         self.protected = mount_points() | {HOME, "/"}
+        self._smb_busy = False
 
     def compose(self) -> ComposeResult:
         yield Header(show_clock=True)
@@ -2238,13 +3522,21 @@ class ModelSpace(App):
             mark_dups(self.models)
             mark_bulk(self.models)
         for v in self.lists():
-            v.set_disks(self.disks)
+            v.set_disks([d for d in self.disks if d.online])
         self.call_after_refresh(self.models_changed)
         self.set_interval(3, self.tick)
         self.set_interval(20, self.refresh_usage)
+        self.auto_remount_smb()
         self.action_rescan()
         if self.models:
             self.refresh_usage()
+
+    def refresh_disks(self) -> None:
+        self.disks = disks_with_smb(self.config)
+        self.protected = mount_points() | {HOME, "/"}
+        for v in self.lists():
+            v.set_disks([d for d in self.disks if d.online])
+        self.models_changed()
 
     def lists(self) -> list[ModelList]:
         return [self.query_one(MoveView), self.query_one(CleanupView)]
@@ -2307,8 +3599,9 @@ class ModelSpace(App):
                 self.call_from_thread(self.update_status, f"{n:,} folders · {short_path(path)}")
             except RuntimeError:
                 pass
-        disks = get_disks()
-        sc = Scanner(disks, self.args.root, progress)
+        disks = disks_with_smb(self.config)
+        online = [d for d in disks if d.online]
+        sc = Scanner(online, self.args.root, progress)
         try:
             models = sc.run(self.args.min_size)
             ann = annotate(models)
@@ -2333,7 +3626,7 @@ class ModelSpace(App):
         mark_bulk(models)
         save_cache(models, self.scanned_at)
         for v in self.lists():
-            v.set_disks(disks)
+            v.set_disks([d for d in disks if d.online])
         self.models_changed()
 
     @work(thread=True, exclusive=True, group="usage")
@@ -2355,6 +3648,261 @@ class ModelSpace(App):
         if changed and rebuild:
             for v in self.lists():
                 v.rebuild()
+
+    # ── SMB shares
+    def _smb_entry_by_disk(self, disk: Disk) -> dict | None:
+        shares = load_smb_shares(self.config)
+        for e in shares:
+            if disk.smb_id and e.get("id") == disk.smb_id:
+                return e
+            if smb_entry_mount(e) == disk.mount:
+                return e
+            if smb_unc(e["host"], e["share"]) == (disk.unc or disk.device):
+                return e
+        return None
+
+    def _upsert_smb_entry(self, entry: dict) -> None:
+        shares = load_smb_shares(self.config)
+        sid = entry["id"]
+        keep = {k: entry[k] for k in ("id", "host", "share", "username", "domain",
+                                      "ro", "auto", "guest", "mount") if k in entry}
+        for i, e in enumerate(shares):
+            if e.get("id") == sid:
+                shares[i] = {**e, **keep}
+                break
+        else:
+            shares.append(keep)
+        save_smb_shares(self.config, shares)
+
+    def action_smb_add(self) -> None:
+        if self._smb_busy:
+            return
+
+        def done(result: dict | list | None) -> None:
+            if not result:
+                return
+            entries = result if isinstance(result, list) else [result]
+            self._start_smb_mounts(entries)
+
+        self.push_screen(SmbMountScreen(), done)
+
+    def _start_smb_mounts(self, entries: list[dict]) -> None:
+        """Mount one or more shares discovered by the Add SMB dialog."""
+        if not entries or self._smb_busy:
+            return
+        # Persist all first so a mid-batch failure still leaves them saved.
+        for entry in entries:
+            e = dict(entry)
+            e.pop("password", None)
+            self._upsert_smb_entry(e)
+        self._smb_busy = True
+        self.scan_note = f"mounting {len(entries)} SMB share{'s' * (len(entries) != 1)}…"
+        self.update_status(self.scan_note)
+        self.smb_mount_many_worker(entries)
+
+    @work(thread=True, exclusive=True, group="smb")
+    def smb_mount_many_worker(self, entries: list[dict]) -> None:
+        ok, failed = [], []
+        for entry in entries:
+            password = entry.get("password") or None
+            clean = {k: v for k, v in entry.items() if k != "password"}
+            try:
+                mount_smb(clean, password=password)
+                ok.append(smb_unc(clean["host"], clean["share"]))
+            except Exception as e:
+                failed.append(f"{smb_unc(clean['host'], clean['share'])}: {e}")
+        self.call_from_thread(self._smb_mount_many_done, ok, failed)
+
+    def _smb_mount_many_done(self, ok: list[str], failed: list[str]) -> None:
+        self._smb_busy = False
+        self.scan_note = ""
+        self.refresh_disks()
+        if ok:
+            self.notify(f"Mounted {', '.join(ok)}")
+            self.action_rescan()
+        for msg in failed[:4]:
+            self.notify(f"Mount failed: {msg}", severity="error", timeout=8)
+        self.update_status()
+
+    def action_smb_mount_saved(self, disk: Disk) -> None:
+        if self._smb_busy:
+            return
+        entry = self._smb_entry_by_disk(disk)
+        if not entry:
+            self.notify("No saved details for that share.", severity="error")
+            return
+        sid = entry.get("id") or smb_id_for(entry["host"], entry["share"])
+        has_creds = entry.get("guest") or smb_creds_path(sid).is_file()
+        if has_creds:
+            self._start_smb_mount(dict(entry), save=False)
+            return
+
+        def done(result: dict | None) -> None:
+            if not result:
+                return
+            self._start_smb_mount(result, save=True)
+
+        self.push_screen(SmbMountScreen(preset=entry, password_only=True), done)
+
+    def action_smb_unmount(self, disk: Disk) -> None:
+        if self._smb_busy or not disk.online:
+            return
+        body = Text()
+        body.append(disk.unc or disk.device, style="bold")
+        body.append(f"\nmounted at {disk.mount}\n\n")
+        body.append("Models on this share stay on the server. "
+                    "Only the local mount is removed.")
+
+        def done(ok: bool | None) -> None:
+            if ok:
+                self._start_smb_unmount(disk.mount)
+
+        self.push_screen(ConfirmScreen("Unmount SMB share?", body, "Unmount", variant="warning"), done)
+
+    def action_smb_forget(self, disk: Disk) -> None:
+        entry = self._smb_entry_by_disk(disk)
+        if not entry and not disk.smb_id:
+            self.notify("Nothing to forget.", severity="warning")
+            return
+        unc = disk.unc or (smb_unc(entry["host"], entry["share"]) if entry else disk.device)
+        body = Text()
+        body.append(unc, style="bold")
+        body.append("\n\nRemoves the saved entry and credentials. ")
+        if disk.online:
+            body.append("The share will also be unmounted.")
+        else:
+            body.append("It is not currently mounted.")
+
+        def done(ok: bool | None) -> None:
+            if not ok:
+                return
+            self._forget_smb(disk, entry)
+
+        self.push_screen(ConfirmScreen("Forget SMB share?", body, "Forget", variant="error"), done)
+
+    def _forget_smb(self, disk: Disk, entry: dict | None) -> None:
+        sid = (entry or {}).get("id") or disk.smb_id
+        if disk.online:
+            try:
+                unmount_smb(disk.mount)
+            except RuntimeError as e:
+                self.notify(f"Unmount failed: {e}", severity="error")
+                return
+        shares = [e for e in load_smb_shares(self.config)
+                  if e.get("id") != sid and smb_entry_mount(e) != disk.mount]
+        save_smb_shares(self.config, shares)
+        if sid:
+            delete_smb_creds(sid)
+        mnt = disk.mount
+        if _under(mnt, SMB_MNT_DIR):
+            try:
+                os.rmdir(mnt)
+            except OSError:
+                pass
+        self.refresh_disks()
+        self.notify(f"Forgot {disk.unc or disk.device}")
+
+    def _start_smb_mount(self, entry: dict, save: bool) -> None:
+        if self._smb_busy:
+            return
+        self._smb_busy = True
+        password = entry.pop("password", None) or None
+        if save:
+            self._upsert_smb_entry(entry)
+        unc = smb_unc(entry["host"], entry["share"])
+        self.scan_note = f"mounting {unc}…"
+        self.update_status(self.scan_note)
+        self.smb_mount_worker(entry, password)
+
+    @work(thread=True, exclusive=True, group="smb")
+    def smb_mount_worker(self, entry: dict, password: str | None) -> None:
+        try:
+            mount_smb(entry, password=password)
+        except Exception as e:
+            self.call_from_thread(self._smb_mount_done, entry, str(e))
+            return
+        self.call_from_thread(self._smb_mount_done, entry, None)
+
+    def _smb_mount_done(self, entry: dict, err: str | None) -> None:
+        self._smb_busy = False
+        unc = smb_unc(entry["host"], entry["share"])
+        if err:
+            self.scan_note = ""
+            self.update_status()
+            self.notify(f"Mount failed: {err}", severity="error", timeout=8)
+            # Offer password retry when credentials were rejected.
+            if "permission" in err.lower() or "denied" in err.lower() or "logon" in err.lower():
+                def done(result: dict | None) -> None:
+                    if result:
+                        self._start_smb_mount(result, save=True)
+                self.push_screen(SmbMountScreen(preset=entry, password_only=True), done)
+            return
+        self.notify(f"Mounted {unc}")
+        self.refresh_disks()
+        self.action_rescan()
+
+    def _start_smb_unmount(self, mount_path: str) -> None:
+        if self._smb_busy:
+            return
+        self._smb_busy = True
+        self.scan_note = f"unmounting {short_path(mount_path)}…"
+        self.update_status(self.scan_note)
+        self.smb_unmount_worker(mount_path)
+
+    @work(thread=True, exclusive=True, group="smb")
+    def smb_unmount_worker(self, mount_path: str) -> None:
+        try:
+            unmount_smb(mount_path)
+        except Exception as e:
+            self.call_from_thread(self._smb_unmount_done, mount_path, str(e))
+            return
+        self.call_from_thread(self._smb_unmount_done, mount_path, None)
+
+    def _smb_unmount_done(self, mount_path: str, err: str | None) -> None:
+        self._smb_busy = False
+        self.scan_note = ""
+        if err:
+            self.update_status()
+            self.notify(f"Unmount failed: {err}", severity="error", timeout=8)
+            return
+        # Drop models that lived on the now-unmounted path from the live index.
+        gone_devs = {m.dev for m in self.models
+                     if m.path == mount_path or m.path.startswith(mount_path.rstrip("/") + "/")}
+        if gone_devs:
+            self.models = [m for m in self.models if m.dev not in gone_devs]
+            save_cache(self.models, self.scanned_at)
+        self.refresh_disks()
+        self.notify(f"Unmounted {short_path(mount_path)}")
+
+    @work(thread=True, exclusive=True, group="smb-auto")
+    def auto_remount_smb(self) -> None:
+        """Remount saved shares marked auto that aren't currently mounted."""
+        if not find_mount_cifs():
+            return
+        mounted = []
+        failed = []
+        for entry in load_smb_shares(self.config):
+            if not entry.get("auto", True):
+                continue
+            mnt = smb_entry_mount(entry)
+            if is_path_mounted(mnt):
+                continue
+            try:
+                mount_smb(entry)
+                mounted.append(smb_unc(entry["host"], entry["share"]))
+            except Exception as e:
+                failed.append(f"{smb_unc(entry['host'], entry['share'])}: {e}")
+        if mounted or failed:
+            self.call_from_thread(self._auto_remount_done, mounted, failed)
+
+    def _auto_remount_done(self, mounted: list[str], failed: list[str]) -> None:
+        if mounted:
+            self.refresh_disks()
+            self.notify(f"Remounted {', '.join(mounted)}")
+            if not self.scanning:
+                self.action_rescan()
+        for msg in failed[:3]:
+            self.notify(f"Auto-mount failed: {msg}", severity="warning", timeout=6)
 
     def action_show_tab(self, tab: str) -> None:
         self.query_one(TabbedContent).active = tab

@@ -33,6 +33,16 @@ select the longest-unused models until that much space would be freed.
 
 ![Clean up](docs/cleanup.svg)
 
+**SMB shares** — from Storage, **Add SMB share…** (or press `s`). Enter a username
+and password, leave the host blank, and press **Find shares**: the LAN is scanned
+for SMB servers (TCP 445) and every disk share those credentials can see is listed.
+Select the ones you want and mount them. Or type a host/IP to list only that
+server. Mounts use `mount.cifs` under `~/.local/share/model-space/mnt/`; credentials
+are stored mode `0600` under `~/.local/share/model-space/creds/`; shares marked
+*Remount on startup* come back automatically. Unmount or Forget from the card.
+Needs `cifs-utils` (`mount.cifs`). Optional but recommended: `smbclient` for more
+reliable share listing (`sudo apt install smbclient`).
+
 ### What it understands
 
 - GGUF (including multi-part `-00001-of-00005` shards), safetensors, PyTorch `.bin/.pt/.pth`,
@@ -57,10 +67,11 @@ select the longest-unused models until that much space would be freed.
 ## Install
 
 Linux only. Needs Python 3.10+ and [Textual](https://github.com/Textualize/textual)
-(developed against Textual 8.2).
+(developed against Textual 8.2). SMB mounts need `cifs-utils` (`mount.cifs`).
 
 ```sh
 pip install --user textual           # or: pipx/uv, or your distro's package
+sudo apt install cifs-utils smbclient # optional; SMB mount + share discovery
 curl -LO https://raw.githubusercontent.com/DingoOz/model-space/main/model-space
 chmod +x model-space && mv model-space ~/.local/bin/   # anywhere on your PATH
 ```
@@ -83,6 +94,7 @@ model-space --root /data     # also scan this folder (repeatable)
 | `/` | filter |
 | `m` | move selected (tab 2) |
 | `d` | delete selected (tab 3) |
+| `s` | add SMB share (Storage) |
 | `r` | rescan |
 | `ctrl+p` | command palette (change theme, etc.) |
 | `q` | quit |
@@ -109,8 +121,10 @@ Click a column header to sort by it.
   and environment files their `ExecStart=` lines run. Models referenced only from a
   config file elsewhere won't be flagged.
 
-Settings (theme, last destination folder per disk) live in
-`~/.config/model-space/config.json`.
+Settings (theme, last destination folder per disk, saved SMB shares) live in
+`~/.config/model-space/config.json`. SMB passwords are kept separately under
+`~/.local/share/model-space/creds/` (mode `0600`); mount points under
+`~/.local/share/model-space/mnt/`.
 
 ## License
 
